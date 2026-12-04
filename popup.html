@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root { --bg:#fff; --fg:#1d1d1f; --muted:#6e6e73; --line:#e5e5ea; --accent:#2f6feb; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg:#1e1e22; --fg:#f2f2f5; --muted:#9a9aa3; --line:#34343a; --accent:#5b8cff; }
+    }
+    body { margin:0; width:270px; font:13px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+    header { padding:12px 14px 8px; font-weight:600; font-size:14px; }
+    .status { padding:0 14px 10px; color:var(--muted); border-bottom:1px solid var(--line); }
+    .row { display:flex; align-items:center; justify-content:space-between; padding:10px 14px; border-bottom:1px solid var(--line); gap:10px; }
+    .row span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    input[type=checkbox] { width:16px; height:16px; accent-color:var(--accent); flex:none; }
+    .actions { padding:12px 14px; }
+    button { width:100%; padding:8px; border:0; border-radius:6px; background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+    button:disabled { opacity:.5; cursor:default; }
+  </style>
+</head>
+<body>
+  <header>Auto Translate DE → EN</header>
+  <div class="status" id="status">Checking this page…</div>
+  <label class="row"><span>Auto-translate German pages</span><input type="checkbox" id="enabled" /></label>
+  <label class="row"><span id="siteLabel">Disable on this site</span><input type="checkbox" id="excluded" /></label>
+  <div class="actions"><button id="toggle" disabled>…</button></div>
+  <script src="popup.js"></script>
+</body>
+</html>
