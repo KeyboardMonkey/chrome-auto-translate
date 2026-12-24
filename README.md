@@ -3,10 +3,11 @@
 A Manifest V3 extension for Chrome, Brave or any Chromium browser (version 119 or newer) that translates German text into English automatically, with no clicks and no prompts. German pages are translated completely. On any other page, only the German parts are.
 
 ## Install
-1. Open `brave://extensions` or `chrome://extensions`.
-2. Turn on **Developer mode** (top right).
-3. Click **Load unpacked** and pick this folder.
-4. Optional: turn off Brave's own translate prompt in `brave://settings/languages` so the two don't fight.
+1. Download the zip from the [latest release](https://github.com/KeyboardMonkey/chrome-auto-translate/releases/latest) and unpack it.
+2. Open `brave://extensions` or `chrome://extensions`.
+3. Turn on **Developer mode** (top right).
+4. Click **Load unpacked** and pick the unpacked folder.
+5. Optional: turn off Brave's own translate prompt in `brave://settings/languages` so the two don't fight.
 
 Tabs that were already open need a reload.
 
@@ -45,3 +46,11 @@ Tabs that were already open need a reload.
 | `background.js` | Translation service: batching, priority queue, retries, persistent cache |
 | `content.js` | Detection, segmenting, DOM updates, mutation tracking |
 | `popup.html` / `popup.js` | Toolbar popup |
+| `scripts/package.py` | Builds and checks the zips |
+| `releases/` | Zip of every version. The current one is also in the root |
+| `CHANGELOG.md` | Release notes |
+
+## Releasing a new version
+1. Raise `version` in `manifest.json` and add a matching section to `CHANGELOG.md`.
+2. Run `python3 scripts/package.py` and commit the zips it creates.
+3. Merge to `main`. GitHub Actions checks the zip against the source and publishes the release.
