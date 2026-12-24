@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Auto Translate DE → EN",
-  "version": "1.0.0",
-  "description": "Automatically translates German pages into English the moment they load. No clicks, no prompts.",
+  "version": "1.1.0",
+  "description": "Automatically translates German text into English the moment it loads, on any page. No clicks, no prompts.",
+  "minimum_chrome_version": "119",
   "permissions": ["storage", "unlimitedStorage"],
   "host_permissions": ["https://translate.googleapis.com/*"],
   "background": {
@@ -14,7 +15,8 @@
       "js": ["content.js"],
       "run_at": "document_start",
       "all_frames": true,
-      "match_about_blank": true
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
     }
   ],
   "action": {

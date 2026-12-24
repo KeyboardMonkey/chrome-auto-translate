@@ -1,12 +1,24 @@
-// Auto Translate DE → EN — content script.
-// Detects German pages, translates every visible string (viewport first),
-// and keeps translating whatever the page adds or changes later.
+// Syed Ishaq B. | ishaqzafar.com
+// Auto Translate DE → EN: content script.
+// Translates German text wherever it appears (viewport first), and keeps
+// translating whatever the page adds or changes later.
+//  - German page: everything is translated.
+//  - Any other page: only the German fragments are translated.
 (() => {
   'use strict';
   if (window.__autoTranslateDeEn) return;
   window.__autoTranslateDeEn = true;
 
   const HOST = location.hostname;
+  // Site shown in the address bar, so per-site settings also cover its iframes.
+  const TOP_HOST = (() => {
+    try {
+      const up = location.ancestorOrigins;
+      return up && up.length ? new URL(up[up.length - 1]).hostname : HOST;
+    } catch {
+      return HOST;
+    }
+  })();
   const REVEAL_CAP_MS = 1200; // never keep the page hidden longer than this
   const FLUSH_DELAY_MS = 40; // batch DOM changes this long before translating
   // On-screen text: small batches, so several go out in parallel and land fast.
@@ -14,6 +26,9 @@
   const CHUNK = { prio: { items: 40, chars: 2500 }, rest: { items: 150, chars: 20000 } };
   const SEG_MAX_ITEMS = 40;
   const SEG_MAX_CHARS = 3000;
+  const SHADOW_SWEEP_MS = 3000; // attachShadow() fires no mutation, so look for new roots
+  const RETRY_MIN_MS = 5000;
+  const RETRY_MAX_MS = 5 * 60 * 1000;
 
   const SKIP_TAGS = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'CODE', 'PRE', 'TEMPLATE', 'IFRAME',
@@ -29,19 +44,60 @@
     '[title],[alt],[placeholder],[aria-label],input[type=submit],input[type=button],input[type=reset]';
   const HTML_NS = 'http://www.w3.org/1999/xhtml';
   const HAS_LETTER = /\p{L}/u;
+  const CODE_VIEWS = ['monaco-editor', 'cm-editor', 'CodeMirror', 'blob-code', 'react-code-lines'];
+
+  // ---------- local language hints ----------
+  // Cheap offline check that decides what may be sent to Google on pages that
+  // aren't German. Google confirms the language, so a wrong 'de' is harmless.
+  const DE_WORDS = new Set(
+    ('und der das ist nicht mit für von auf ein eine einen einem einer eines zu dem im bei oder auch sich wir sie ich ' +
+      'ihr ihre ihren ihrem ihrer mein meine unser unsere als nach aus über werden wird wurde wurden sind haben ' +
+      'kann können zum zur vom beim durch noch nur wenn aber wie mehr alle sehr hier jetzt keine kein ' +
+      'weiter zurück anmelden abmelden suche suchen startseite einstellungen datenschutz impressum anzeigen ' +
+      'speichern abbrechen löschen teilen antworten nachricht nachrichten heute gestern morgen uhr jahre monate')
+      .split(' ')
+  );
+  const EN_WORDS = new Set(
+    ('the and of to you your for with is are from this that it be on by we our at or as in not have has can will ' +
+      'more all about new what how who when').split(' ')
+  );
+  const DE_MORPH =
+    /(?:.{4}(?:ungen|ung|ungs\p{L}+|keit|keiten|heit|heiten|schaft|schaften|leiter|leiterin|leitung|berater|beraterin|entwickler|entwicklerin|mitarbeiter|beauftragter?|verwalter|techniker|ingenieur|kaufmann|kauffrau|gruppe|bereich)|^(?:netzwerk|sicherheit|schwachstell|geschäft|abteilung|bereich|unternehm|entwickl|verwaltung|wirtschaft|versicherung|anwendung|applikation|fach|vertrieb|projektleit|kunden|arbeits|gesellschaft|informations(?:sicherheit|technik))\p{L}{3,})$/iu;
+
+  function classify(text) {
+    const words = text.toLowerCase().match(/\p{L}+/gu) || [];
+    let en = 0;
+    let long = false;
+    for (const w of words) {
+      if (/[äöüß]/.test(w) || DE_WORDS.has(w) || DE_MORPH.test(w)) return 'de';
+      if (EN_WORDS.has(w)) en++;
+      if (w.length >= 14) long = true; // possibly a German compound
+    }
+    if (en && en / words.length >= 0.15 && (!long || words.length >= 8)) return 'en';
+    return 'unknown';
+  }
 
   // ---------- state ----------
   let settings = { enabled: true, excluded: [] };
   let active = false; // currently translating this document
+  let full = false; // whole page is German: translate everything as German
+  let forced = false; // user asked for this page: skip the local language filter
+  let germanSeen = false; // Google confirmed German text on this (non-German) page
+  let failing = false; // last request failed; a retry is scheduled
+  let retryTimer = null;
+  let retryDelay = RETRY_MIN_MS;
+  let translatedCount = 0;
   let showingOriginal = false;
   let detected = null; // 'de' | 'other' | null
   let observer = null;
+  let observedRoots = new WeakSet();
   let flushTimer = null;
   const pendingRoots = new Set();
   const textState = new WeakMap(); // Text -> {orig, trans}
   const attrState = new WeakMap(); // Element -> {attr: {orig, trans}}
-  const localCache = new Map(); // source -> translation
-  const inflight = new Map(); // source -> Promise<translation|null>
+  // Keys are "<lang>|<source>". Values: translation, or false for "not German".
+  const localCache = new Map();
+  const inflight = new Map(); // key -> Promise<translation|false|null>
   let lastUrl = location.href;
 
   // ---------- anti-flash ----------
@@ -86,19 +142,56 @@
     return out;
   };
 
+  // Parent element, continuing from a shadow root to its host.
+  const parentOf = (n) => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+
+  const shadowOf = (el) => {
+    try {
+      return chrome.dom.openOrClosedShadowRoot(el);
+    } catch {
+      return el.shadowRoot || null;
+    }
+  };
+
+  // root plus every shadow root below it (open or closed).
+  function scopesIn(root, out = []) {
+    out.push(root);
+    const visit = (el) => {
+      const sr = el.namespaceURI === HTML_NS && shadowOf(el);
+      if (sr) scopesIn(sr, out);
+    };
+    if (root.nodeType === 1) visit(root);
+    for (const el of root.querySelectorAll('*')) visit(el);
+    return out;
+  }
+
+  const hasOptOut = (el) =>
+    el.getAttribute('translate') === 'no' || (!!el.classList && el.classList.contains('notranslate'));
+
   function isSkippedEl(el) {
     if (el.namespaceURI !== HTML_NS) return true; // SVG / MathML
     if (SKIP_TAGS.has(el.tagName)) return true;
-    if (el.getAttribute('translate') === 'no') return true;
-    if (el.classList && el.classList.contains('notranslate')) return true;
+    // Inline opt-outs protect names, tokens and icon ligatures. Block-level ones
+    // are handled by optedOut(), because sites put them on whole pages.
+    if (!forced && isInline(el) && hasOptOut(el)) return true;
+    if (CODE_VIEWS.some((c) => el.classList.contains(c))) return true;
     const ce = el.getAttribute('contenteditable');
     if (ce !== null && ce !== 'false') return true;
     return false;
   }
 
-  function insideSkipped(el) {
-    for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
+  function insideSkipped(node) {
+    for (let e = node.nodeType === 1 ? node : parentOf(node) || node.host; e; e = parentOf(e)) {
       if (isSkippedEl(e)) return true;
+    }
+    return false;
+  }
+
+  // Inside a block marked translate="no": only text that is really German gets
+  // translated there. On <html>/<body> the marker is ignored completely.
+  function optedOut(node) {
+    for (let e = node.nodeType === 1 ? node : node.host; e; e = parentOf(e)) {
+      if (e !== document.documentElement && e !== document.body && hasOptOut(e)) return true;
     }
     return false;
   }
@@ -106,8 +199,10 @@
   const isInline = (el) => INLINE_TAGS.has(el.tagName) && el.namespaceURI === HTML_NS;
 
   function blockOf(node) {
-    let el = node.nodeType === 1 ? node : node.parentElement;
-    while (el && isInline(el) && el.parentElement) el = el.parentElement;
+    // Parent may be a shadow root: text and inline elements can sit directly in it.
+    const up = (n) => n.parentElement || (n.parentNode && n.parentNode.host ? n.parentNode : null);
+    let el = node.nodeType === 3 ? up(node) : node;
+    while (el && el.nodeType === 1 && isInline(el) && up(el)) el = up(el);
     return el;
   }
 
@@ -177,7 +272,7 @@
         .map((e, i) => (i && e.spaceBefore ? ' ' : '') + `<a i=${i}>${escapeHtml(e.core)}</a>`)
         .join('');
     }
-    return { src, entries, apply: (out) => applySegment(entries, out) };
+    return { src, plain: entries.map((e) => e.core).join(' '), apply: (out) => applySegment(entries, out) };
   }
 
   const PUNCT_START = /^[.,;:!?…)\]}]/;
@@ -217,7 +312,7 @@
   }
 
   function applySegment(entries, out) {
-    if (out == null || !active || showingOriginal) return;
+    if (typeof out !== 'string' || !active || showingOriginal) return;
     const parts =
       entries.length === 1 ? [decodeHtml(out.replace(/<\/?a[^>]*>/g, '')).trim()] : parseMarked(out, entries.length);
     entries.forEach((e, i) => {
@@ -230,6 +325,7 @@
       // "War</a> , the city": no space before punctuation.
       const lead = PUNCT_START.test(text) && i > 0 ? '' : e.lead;
       const val = text ? lead + text + e.trail : e.lead || e.trail ? ' ' : '';
+      if (!textState.has(n) && val !== e.src) translatedCount++;
       textState.set(n, { orig: e.src, trans: val });
       if (n.nodeValue !== val) n.nodeValue = val;
     });
@@ -237,9 +333,10 @@
 
   // ---------- attributes ----------
   function attrSegments(root, out) {
-    const els = root.nodeType === 1 ? [root, ...root.querySelectorAll(ATTR_SELECTOR)] : [];
+    const els = [...root.querySelectorAll(ATTR_SELECTOR)];
+    if (root.nodeType === 1) els.push(root);
     for (const el of els) {
-      if (el.nodeType !== 1 || insideSkippedCached(el)) continue;
+      if (insideSkippedCached(el)) continue;
       const names = [...ATTRS];
       if (el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type)) names.push('value');
       for (const name of names) {
@@ -251,8 +348,9 @@
         out.push({
           block: el, // for viewport priority (link titles off-screen can wait)
           src: escapeHtml(src.trim()),
+          plain: src,
           apply: (res) => {
-            if (res == null || !active || showingOriginal) return;
+            if (typeof res !== 'string' || !active || showingOriginal) return;
             if (el.getAttribute(name) !== value) return;
             const val = fixCase(src, decodeHtml(res).trim());
             const m = attrState.get(el) || {};
@@ -276,14 +374,19 @@
     skipCache = new WeakMap();
     const blocks = new Set();
     const segs = [];
+    const scopes = new Set();
     for (const root of roots) {
       if (!root.isConnected) continue;
+      if (root.nodeType === 3) scopes.add(root);
+      else for (const sc of scopesIn(root)) scopes.add(sc);
+    }
+    for (const root of scopes) {
       if (root.nodeType === 3) {
         const b = blockOf(root);
         if (b) blocks.add(b);
         continue;
       }
-      if (root.nodeType !== 1) continue;
+      if (root.nodeType === 11) observe(root);
       // Every text node under root, grouped by its block.
       const b0 = blockOf(root);
       if (b0) blocks.add(b0);
@@ -307,71 +410,112 @@
       if (!b.isConnected || insideSkippedCached(b)) continue;
       segs.push(...buildSegments(b).map((s) => ({ ...s, block: b })));
     }
-    return segs;
+    return segs.filter(wanted);
+  }
+
+  // Decides whether a segment is translated, and tags it with the language mode:
+  // 'de' = treat as German, 'auto' = let Google detect and keep it only if German.
+  function wanted(seg) {
+    const asGerman = full && (forced || !optedOut(seg.block));
+    seg.key = (asGerman ? 'de|' : 'auto|') + seg.src;
+    if (asGerman || forced) return true;
+    const c = classify(seg.plain);
+    return c === 'de' || (c === 'unknown' && germanSeen);
   }
 
   // ---------- translation transport ----------
-  function sendChunk(chunk, prio) {
+  function sendChunk(chunk, lang, prio) {
+    const failed = chunk.map(() => null);
     return new Promise((resolve) => {
       try {
-        chrome.runtime.sendMessage({ type: 'tr', q: chunk, prio }, (resp) => {
-          if (chrome.runtime.lastError || !resp) return resolve(chunk.map(() => null));
+        chrome.runtime.sendMessage({ type: 'tr', q: chunk, lang, prio }, (resp) => {
+          if (chrome.runtime.lastError || !resp) return resolve(failed);
           resolve(resp.r);
         });
       } catch {
-        resolve(chunk.map(() => null)); // extension reloaded / context gone
+        resolve(failed); // extension reloaded / context gone
       }
     });
   }
 
-  function requestAll(sources, prio) {
-    // sources: unique strings not in localCache and not in flight.
+  function onChunkResult(chunk, arr, lang) {
+    if (arr.includes(null)) {
+      scheduleRetry();
+    } else {
+      failing = false;
+      retryDelay = RETRY_MIN_MS;
+    }
+    // First confirmed German text on a non-German page: also check the strings
+    // the local hints couldn't place. Unchanged results (names) don't count.
+    if (lang === 'auto' && !germanSeen && arr.some((r, i) => typeof r === 'string' && r !== chunk[i])) {
+      germanSeen = true;
+      rescan();
+    }
+  }
+
+  // Failed strings aren't cached, so a full scan requests exactly those again.
+  function scheduleRetry() {
+    failing = true;
+    if (retryTimer || !chrome.runtime?.id) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      failing = false; // set again if the retry fails too
+      rescan();
+    }, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
+  }
+
+  function rescan() {
+    if (!active || showingOriginal) return;
+    pendingRoots.add(document.documentElement);
+    scheduleFlush();
+  }
+
+  function requestAll(segs, lang, prio) {
+    // segs: unique keys, not in localCache and not in flight.
     const lim = prio ? CHUNK.prio : CHUNK.rest;
     let chunk = [];
     let len = 0;
     const flush = () => {
       if (!chunk.length) return;
       const c = chunk;
-      const p = sendChunk(c, prio);
-      c.forEach((s, i) =>
+      const sources = c.map((s) => s.src);
+      const p = sendChunk(sources, lang, prio);
+      c.forEach(({ key }, i) =>
         inflight.set(
-          s,
+          key,
           p.then((arr) => {
-            inflight.delete(s);
+            inflight.delete(key);
             const r = arr[i];
-            if (r != null) localCache.set(s, r);
+            if (r != null) localCache.set(key, r);
             return r;
           })
         )
       );
+      p.then((arr) => onChunkResult(sources, arr, lang));
       chunk = [];
       len = 0;
     };
-    for (const s of sources) {
-      if (chunk.length >= lim.items || (chunk.length && len + s.length > lim.chars)) flush();
+    for (const s of segs) {
+      if (chunk.length >= lim.items || (chunk.length && len + s.src.length > lim.chars)) flush();
       chunk.push(s);
-      len += s.length;
+      len += s.src.length;
     }
     flush();
   }
 
   function translateSegments(segs, prio) {
     const waits = [];
-    const fresh = [];
-    const seen = new Set();
+    const fresh = new Map();
     for (const s of segs) {
-      if (localCache.has(s.src)) {
-        s.apply(localCache.get(s.src));
-      } else {
-        if (!inflight.has(s.src) && !seen.has(s.src)) {
-          seen.add(s.src);
-          fresh.push(s.src);
-        }
-      }
+      if (localCache.has(s.key)) s.apply(localCache.get(s.key));
+      else if (!inflight.has(s.key)) fresh.set(s.key, s);
     }
-    requestAll(fresh, prio);
+    for (const lang of ['de', 'auto']) {
+      requestAll([...fresh.values()].filter((s) => s.key.startsWith(lang + '|')), lang, prio);
+    }
     for (const s of segs) {
-      const p = inflight.get(s.src);
+      const p = inflight.get(s.key);
       if (p) waits.push(p.then((r) => s.apply(r)));
     }
     return Promise.all(waits);
@@ -379,7 +523,7 @@
 
   // ---------- scanning ----------
   function inViewport(el) {
-    const r = el.getBoundingClientRect();
+    const r = (el.host || el).getBoundingClientRect();
     return r.bottom > -50 && r.top < innerHeight * 1.5 && (r.width || r.height);
   }
 
@@ -436,10 +580,10 @@
     if (pendingRoots.size) scheduleFlush();
   }
 
-  function startObserver() {
-    if (observer) return;
-    observer = new MutationObserver(onMutations);
-    observer.observe(document.documentElement, {
+  function observe(root) {
+    if (!observer || observedRoots.has(root)) return;
+    observedRoots.add(root);
+    observer.observe(root, {
       childList: true,
       characterData: true,
       subtree: true,
@@ -448,36 +592,73 @@
     });
   }
 
+  function startObserver() {
+    if (observer) return;
+    observer = new MutationObserver(onMutations);
+    observedRoots = new WeakSet();
+    observe(document.documentElement);
+  }
+
   function stopObserver() {
     if (observer) observer.disconnect();
     observer = null;
   }
 
+  function sweepShadowRoots() {
+    if (!active || showingOriginal || document.hidden || !document.documentElement) return;
+    for (const sc of scopesIn(document.documentElement)) {
+      if (sc.nodeType === 11 && !observedRoots.has(sc)) pendingRoots.add(sc);
+    }
+    if (pendingRoots.size) scheduleFlush();
+  }
+  // Runs when the browser is idle, and less often on huge pages (about 1% of the time at most).
+  function scheduleSweep(delay) {
+    setTimeout(
+      () =>
+        requestIdleCallback(
+          () => {
+            const start = performance.now();
+            sweepShadowRoots();
+            scheduleSweep(Math.max(SHADOW_SWEEP_MS, (performance.now() - start) * 100));
+          },
+          { timeout: 2000 }
+        ),
+      delay
+    );
+  }
+  scheduleSweep(SHADOW_SWEEP_MS);
+
   // ---------- restore originals ----------
   function restoreOriginals() {
     stopObserver();
-    const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_TEXT);
-    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
-      const st = textState.get(t);
-      if (st && t.nodeValue === st.trans) t.nodeValue = st.orig;
-    }
-    for (const el of document.querySelectorAll(ATTR_SELECTOR)) {
-      const map = attrState.get(el);
-      if (!map) continue;
-      for (const [name, st] of Object.entries(map)) {
-        if (el.getAttribute(name) === st.trans) el.setAttribute(name, st.orig);
+    for (const scope of scopesIn(document.documentElement)) {
+      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+      for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+        const st = textState.get(t);
+        if (st && t.nodeValue === st.trans) t.nodeValue = st.orig;
+      }
+      const els = [...scope.querySelectorAll(ATTR_SELECTOR)];
+      if (scope.nodeType === 1) els.push(scope);
+      for (const el of els) {
+        const map = attrState.get(el);
+        if (!map) continue;
+        for (const [name, st] of Object.entries(map)) {
+          if (el.getAttribute(name) === st.trans) el.setAttribute(name, st.orig);
+        }
       }
     }
   }
 
   // ---------- activation ----------
-  const allowed = () => settings.enabled && !settings.excluded.includes(HOST);
+  const allowed = () =>
+    settings.enabled && !settings.excluded.includes(HOST) && !settings.excluded.includes(TOP_HOST);
+
+  // sig:U3llZCBJc2hhcSBCLiB8IGlzaGFxemFmYXIuY29t
 
   function activate() {
     if (active) return;
     active = true;
     showingOriginal = false;
-    rememberGermanHost();
     startObserver();
     if (document.readyState !== 'loading') fullScan();
     else {
@@ -494,8 +675,23 @@
     }
   }
 
+  // The page as a whole turned out to be German.
+  function activateFull() {
+    detected = 'de';
+    if (full) return;
+    full = true;
+    rememberGermanHost();
+    if (active) rescan();
+    else activate();
+  }
+
   function deactivate() {
     active = false;
+    full = false;
+    forced = false;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    failing = false;
     revealPage();
     restoreOriginals();
   }
@@ -518,17 +714,21 @@
   function sampleText(max = 3000) {
     if (!document.body) return '';
     let out = '';
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: (n) =>
-        n.nodeType === 1
-          ? isSkippedEl(n)
-            ? NodeFilter.FILTER_REJECT
-            : NodeFilter.FILTER_SKIP
-          : NodeFilter.FILTER_ACCEPT,
-    });
-    for (let t = walker.nextNode(); t && out.length < max; t = walker.nextNode()) {
-      const s = t.nodeValue.trim();
-      if (s.length > 1 && HAS_LETTER.test(s)) out += s + ' ';
+    for (const scope of scopesIn(document.body)) {
+      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode: (n) =>
+          n.nodeType === 1
+            ? isSkippedEl(n)
+              ? NodeFilter.FILTER_REJECT
+              : NodeFilter.FILTER_SKIP
+            : NodeFilter.FILTER_ACCEPT,
+      });
+      for (let t = walker.nextNode(); t && out.length < max; t = walker.nextNode()) {
+        const st = textState.get(t); // judge the original, not our translation
+        const s = (st && t.nodeValue === st.trans ? st.orig : t.nodeValue).trim();
+        if (s.length > 1 && HAS_LETTER.test(s)) out += s + ' ';
+      }
+      if (out.length >= max) break;
     }
     return out;
   }
@@ -539,8 +739,7 @@
     try {
       const res = await chrome.i18n.detectLanguage(text);
       const de = (res.languages || []).find((l) => l.language === 'de');
-      const top = (res.languages || [])[0];
-      if (de && (de.percentage >= 60 || (top && top.language === 'de'))) return 'de';
+      if (de && de.percentage >= 60) return 'de'; // less than that: mixed page
       return 'other';
     } catch {
       return null;
@@ -548,25 +747,24 @@
   }
 
   async function decide() {
-    if (!allowed() || active) return;
-    if (langIsGerman()) {
-      detected = 'de';
-      return activate();
-    }
+    if (!allowed() || full) return;
+    if (langIsGerman()) return activateFull();
     const d = await detect();
     if (d) detected = d;
-    if (d === 'de' && allowed()) activate();
-    else if (d !== 'de') revealPage();
+    if (d === 'de' && allowed()) activateFull();
+    else revealPage(); // fragments are still translated as they are found
   }
 
   function onUrlChange() {
-    if (active || !allowed()) return;
+    if (!allowed()) return;
+    // The next view of a single-page app may be in another language.
+    if (full && !langIsGerman()) full = false;
     detected = null;
     setTimeout(decide, 500);
     setTimeout(decide, 2000);
   }
 
-  // Watch for SPA URL changes even when not active (observer only runs when active).
+  // Watch for SPA URL changes even when the page doesn't mutate.
   addEventListener('popstate', onUrlChange);
   setInterval(() => {
     if (location.href !== lastUrl) {
@@ -590,9 +788,9 @@
       // confirm once there's text (decide() reveals if it isn't).
       if ((l.deHosts || {})[HOST]) hidePage();
       if (langIsGerman()) {
-        detected = 'de';
-        activate();
+        activateFull();
       } else {
+        activate();
         waitForText();
       }
     })
@@ -604,7 +802,7 @@
       document.addEventListener('DOMContentLoaded', tryIt, { once: true });
       // <html lang> may only become readable once parsing reaches it.
       const iv = setInterval(() => {
-        if (active || document.readyState !== 'loading') return clearInterval(iv);
+        if (full || document.readyState !== 'loading') return clearInterval(iv);
         if (langIsGerman()) {
           clearInterval(iv);
           decide();
@@ -622,28 +820,46 @@
     if (changes.enabled) settings.enabled = changes.enabled.newValue;
     if (changes.excluded) settings.excluded = changes.excluded.newValue || [];
     if (!allowed() && active) deactivate();
-    else if (allowed() && !active) decide();
+    else if (allowed() && !active) {
+      activate();
+      decide();
+    }
+  });
+
+  const status = () => ({
+    active,
+    showingOriginal,
+    detected,
+    failing,
+    translated: translatedCount,
+    lang: langAttr(),
+    host: HOST,
   });
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg) return;
     if (msg.type === 'status') {
-      sendResponse({ active, showingOriginal, detected, lang: langAttr(), host: HOST });
+      sendResponse(status());
+    } else if (msg.type === 'report') {
+      // Every frame answers separately; the popup adds them up.
+      chrome.runtime.sendMessage({ type: 'frameStatus', status: status() }).catch(() => {});
     } else if (msg.type === 'forceTranslate') {
-      // User explicitly asked for this page: translate regardless of detection.
-      if (!active) activate();
-      else if (showingOriginal) {
-        showingOriginal = false;
+      // User explicitly asked for this page: check every string on it.
+      forced = true;
+      showingOriginal = false;
+      retryDelay = RETRY_MIN_MS;
+      if (detected === 'de') full = true;
+      if (active) {
         startObserver();
         fullScan();
-      }
-      sendResponse({ active, showingOriginal });
+      } else activate();
+      sendResponse(status());
     } else if (msg.type === 'showOriginal') {
       if (active && !showingOriginal) {
         showingOriginal = true;
         restoreOriginals();
       }
-      sendResponse({ active, showingOriginal });
+      sendResponse(status());
     }
   });
 })();
