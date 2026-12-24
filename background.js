@@ -1,14 +1,19 @@
 // Translation service: receives batches of strings from content scripts,
 // answers from a persistent cache, and fetches misses from Google Translate.
 
-const ENDPOINT =
-  'https://translate.googleapis.com/translate_a/t?client=gtx&sl=de&tl=en&dj=1&format=html';
-const FALLBACK = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=de&tl=en&dt=t&q=';
+// Two language modes:
+//  - 'de':   the page is German, translate everything as German.
+//  - 'auto': mixed page, Google detects each string; anything not German is
+//            returned as `false` ("leave it alone").
+const ENDPOINT = 'https://translate.googleapis.com/translate_a/t?client=gtx&tl=en&dj=1&format=html&sl=';
+const FALLBACK = 'https://translate.googleapis.com/translate_a/single?client=gtx&tl=en&dt=t&sl=';
 
 // Google's latency is ~650 ms per request almost regardless of size (40k chars ≈ 1.2 s),
 // so a high parallelism with big batches is the fastest way through a large page.
 const MAX_CONCURRENT = 10;
 const CACHE_LIMIT = 20000;
+const COOLDOWN_MIN_MS = 5000; // pause after repeated failures, doubles up to the max
+const COOLDOWN_MAX_MS = 5 * 60 * 1000;
 const CACHE_KEY = 'tcache';
 
 // ---------- persistent LRU cache ----------
@@ -64,69 +69,111 @@ async function withSlot(fn, prio) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- Google requests ----------
-async function fetchBatch(texts) {
+class HttpError extends Error {
+  constructor(status) {
+    super('HTTP ' + status);
+    this.status = status;
+  }
+}
+
+// When Google blocks or is unreachable, stop sending for a while. Hammering it
+// only extends the block. Content scripts retry on their own.
+let blockedUntil = 0;
+let cooldown = COOLDOWN_MIN_MS;
+function startCooldown() {
+  if (Date.now() < blockedUntil) return;
+  blockedUntil = Date.now() + cooldown;
+  cooldown = Math.min(cooldown * 2, COOLDOWN_MAX_MS);
+}
+
+const isGerman = (lang) => /^de\b/i.test(lang || '');
+
+async function fetchBatch(texts, lang) {
   const body = texts.map((t) => 'q=' + encodeURIComponent(t)).join('&');
-  const res = await fetch(ENDPOINT, {
+  const res = await fetch(ENDPOINT + lang, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
     body,
   });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
+  if (!res.ok) throw new HttpError(res.status);
   let data = await res.json();
   if (!Array.isArray(data)) data = [data];
   // With sl=auto items are [text, lang]; with sl=de they are plain strings.
-  const out = data.map((d) => (Array.isArray(d) ? d[0] : d));
+  const out = data.map((d) => {
+    if (!Array.isArray(d)) return d;
+    return lang === 'auto' && !isGerman(d[1]) ? false : d[0];
+  });
   if (out.length !== texts.length) throw new Error('length mismatch');
   return out;
 }
 
-async function fetchSingle(text) {
+async function fetchSingle(text, lang) {
   // Plain-text endpoint: strip our <a i=N> markers; content.js copes with missing markers.
   const plain = text.replace(/<\/?a(?: i=\d+)?>/g, '');
-  const res = await fetch(FALLBACK + encodeURIComponent(plain));
-  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const res = await fetch(FALLBACK + lang + '&q=' + encodeURIComponent(plain));
+  if (!res.ok) throw new HttpError(res.status);
   const data = await res.json();
+  if (lang === 'auto' && !isGerman(data[2])) return false;
   return (data[0] || []).map((s) => s[0] || '').join('');
 }
 
-async function translateMisses(texts, prio) {
+// Blocked (429/403), server trouble (5xx) or no network at all (fetch TypeError).
+const isOutage = (e) => e instanceof TypeError || e.status === 429 || e.status === 403 || e.status >= 500;
+
+async function translateMisses(texts, lang, prio) {
+  const none = texts.map(() => null);
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      return await withSlot(() => fetchBatch(texts), prio);
+      const out = await withSlot(() => (Date.now() < blockedUntil ? null : fetchBatch(texts, lang)), prio);
+      if (!out) return none;
+      cooldown = COOLDOWN_MIN_MS;
+      return out;
     } catch (e) {
+      console.warn('Translation request failed:', e.message);
+      if (e.status === 429 || (attempt === 2 && isOutage(e))) {
+        startCooldown();
+        return none;
+      }
       if (attempt < 2) await sleep(300 * 2 ** attempt);
     }
   }
-  // Batch endpoint keeps failing: go one string at a time, never break the page.
+  // Google rejects this particular batch: go one string at a time.
   return Promise.all(
-    texts.map((t) => withSlot(() => fetchSingle(t), prio).catch(() => null))
+    texts.map((t) =>
+      withSlot(() => (Date.now() < blockedUntil ? null : fetchSingle(t, lang)), prio).catch((e) => {
+        if (isOutage(e)) startCooldown();
+        return null;
+      })
+    )
   );
 }
 
 // Coalesce identical in-flight strings coming from several tabs/frames.
 const inflight = new Map();
 
-async function translate(texts, prio) {
+async function translate(texts, lang, prio) {
   await cacheReady;
+  const keyOf = (t) => (lang === 'auto' ? 'auto|' + t : t);
   const result = new Array(texts.length);
   const misses = [];
   const waits = [];
   texts.forEach((t, i) => {
-    const hit = cacheGet(t);
+    const k = keyOf(t);
+    const hit = cacheGet(k);
     if (hit !== undefined) result[i] = hit;
-    else if (inflight.has(t)) waits.push(inflight.get(t).then((r) => (result[i] = r)));
+    else if (inflight.has(k)) waits.push(inflight.get(k).then((r) => (result[i] = r)));
     else misses.push(i);
   });
 
   if (misses.length) {
     const missTexts = misses.map((i) => texts[i]);
-    const p = translateMisses(missTexts, prio);
-    missTexts.forEach((t, j) => inflight.set(t, p.then((arr) => arr[j])));
+    const p = translateMisses(missTexts, lang, prio);
+    missTexts.forEach((t, j) => inflight.set(keyOf(t), p.then((arr) => arr[j])));
     const arr = await p;
     missTexts.forEach((t, j) => {
-      inflight.delete(t);
+      inflight.delete(keyOf(t));
       result[misses[j]] = arr[j];
-      if (arr[j] != null) cacheSet(t, arr[j]);
+      if (arr[j] != null) cacheSet(keyOf(t), arr[j]);
     });
   }
   await Promise.all(waits);
@@ -135,11 +182,12 @@ async function translate(texts, prio) {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === 'tr' && Array.isArray(msg.q)) {
-    translate(msg.q, !!msg.prio)
+    translate(msg.q, msg.lang === 'auto' ? 'auto' : 'de', !!msg.prio)
       .then((r) => sendResponse({ r }))
       .catch(() => sendResponse({ r: msg.q.map(() => null) }));
     return true; // async response
   }
+  if (msg && msg.type === 'retryNow') blockedUntil = 0; // user pressed "Retry now"
   if (msg && msg.type === 'clearCache') {
     cache.clear();
     chrome.storage.local.remove(CACHE_KEY).then(() => sendResponse({ ok: true }));

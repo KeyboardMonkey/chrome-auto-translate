@@ -4,11 +4,26 @@ let tab = null;
 let host = '';
 let state = null; // status from the tab's top frame
 
+// Status of the top frame, plus translated/failing totals over all frames.
 async function getStatus() {
+  const frames = [];
+  const collect = (msg, sender) => {
+    if (msg && msg.type === 'frameStatus' && sender.tab && sender.tab.id === tab.id) frames.push(msg.status);
+  };
+  chrome.runtime.onMessage.addListener(collect);
   try {
-    return await chrome.tabs.sendMessage(tab.id, { type: 'status' }, { frameId: 0 });
+    const top = await chrome.tabs.sendMessage(tab.id, { type: 'status' }, { frameId: 0 });
+    chrome.tabs.sendMessage(tab.id, { type: 'report' }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 120));
+    if (frames.length) {
+      top.translated = frames.reduce((n, f) => n + f.translated, 0);
+      top.failing = frames.some((f) => f.failing);
+    }
+    return top;
   } catch {
     return null; // no content script (chrome://, store pages, tab opened before install)
+  } finally {
+    chrome.runtime.onMessage.removeListener(collect);
   }
 }
 
@@ -21,24 +36,26 @@ function render() {
     return;
   }
   btn.disabled = false;
-  if (state.active && !state.showingOriginal) {
-    $('status').textContent = 'German page: translated to English.';
-    btn.textContent = 'Show original';
-  } else if (state.active && state.showingOriginal) {
+  if (state.active && state.showingOriginal) {
     $('status').textContent = 'Showing the original German.';
     btn.textContent = 'Translate again';
+  } else if (state.active && state.failing) {
+    $('status').textContent = 'Google Translate is not answering (rate limit or network). Retrying automatically.';
+    btn.textContent = 'Retry now';
+  } else if (state.active && state.translated) {
+    $('status').textContent = `Translated to English (${state.translated} text${state.translated === 1 ? '' : 's'}).`;
+    btn.textContent = 'Show original';
   } else {
-    $('status').textContent =
-      state.detected === 'other' ? 'Not a German page: left untouched.' : 'Not translating this page.';
+    $('status').textContent = state.active ? 'No German text found so far.' : 'Not translating this page.';
     btn.textContent = 'Translate this page anyway';
   }
 }
 
 async function init() {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  try {
-    host = new URL(tab.url).hostname;
-  } catch {}
+  // tab.url needs an extra permission; the content script knows the host anyway.
+  state = await getStatus();
+  host = state ? state.host : '';
   $('siteLabel').textContent = host ? `Disable on ${host}` : 'Disable on this site';
 
   const s = await chrome.storage.sync.get({ enabled: true, excluded: [] });
@@ -46,8 +63,9 @@ async function init() {
   $('excluded').checked = !!host && s.excluded.includes(host);
   $('excluded').disabled = !host;
 
-  state = await getStatus();
   render();
+  // Keep the numbers live while the popup is open.
+  setInterval(async () => ((state = await getStatus()), render()), 1000);
 }
 
 $('enabled').addEventListener('change', async (e) => {
@@ -64,8 +82,9 @@ $('excluded').addEventListener('change', async (e) => {
 });
 
 $('toggle').addEventListener('click', async () => {
-  const type = state && state.active && !state.showingOriginal ? 'showOriginal' : 'forceTranslate';
+  const type = state && state.active && state.translated && !state.failing && !state.showingOriginal ? 'showOriginal' : 'forceTranslate';
   try {
+    if (state && state.failing) await chrome.runtime.sendMessage({ type: 'retryNow' }).catch(() => {});
     await chrome.tabs.sendMessage(tab.id, { type }); // all frames
   } catch {}
   state = await getStatus();
