@@ -18,6 +18,8 @@ async function getStatus() {
     if (frames.length) {
       top.translated = frames.reduce((n, f) => n + f.translated, 0);
       top.failing = frames.some((f) => f.failing);
+      top.broken = frames.some((f) => f.broken);
+      top.remaining = frames.reduce((n, f) => n + f.remaining, 0);
     }
     return top;
   } catch {
@@ -26,6 +28,8 @@ async function getStatus() {
     chrome.runtime.onMessage.removeListener(collect);
   }
 }
+
+const texts = (n) => `${n} text${n === 1 ? '' : 's'}`;
 
 function render() {
   const btn = $('toggle');
@@ -42,8 +46,14 @@ function render() {
   } else if (state.active && state.failing) {
     $('status').textContent = 'Google Translate is not answering (rate limit or network). Retrying automatically.';
     btn.textContent = 'Retry now';
+  } else if (state.active && state.broken) {
+    $('status').textContent = 'An error interrupted the translation. Some text may still be German.';
+    btn.textContent = 'Try again';
+  } else if (state.active && state.remaining) {
+    $('status').textContent = `Translating: ${state.translated} done, ${state.remaining} to go.`;
+    btn.textContent = state.translated ? 'Show original' : 'Try again';
   } else if (state.active && state.translated) {
-    $('status').textContent = `Translated to English (${state.translated} text${state.translated === 1 ? '' : 's'}).`;
+    $('status').textContent = `Translated to English (${texts(state.translated)}).`;
     btn.textContent = 'Show original';
   } else {
     $('status').textContent = state.active ? 'No German text found so far.' : 'Not translating this page.';
@@ -82,7 +92,7 @@ $('excluded').addEventListener('change', async (e) => {
 });
 
 $('toggle').addEventListener('click', async () => {
-  const type = state && state.active && state.translated && !state.failing && !state.showingOriginal ? 'showOriginal' : 'forceTranslate';
+  const type = state && state.active && state.translated && !state.failing && !state.broken && !state.showingOriginal ? 'showOriginal' : 'forceTranslate';
   try {
     if (state && state.failing) await chrome.runtime.sendMessage({ type: 'retryNow' }).catch(() => {});
     await chrome.tabs.sendMessage(tab.id, { type }); // all frames

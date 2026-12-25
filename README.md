@@ -37,7 +37,7 @@ Tabs that were already open need a reload.
 - Global on/off switch.
 - Disable on the current site.
 - Show original / Translate again / Translate this page anyway (checks every string on the page, ignoring the offline check and all opt-out markers).
-- Status: how many texts were translated, or that Google isn't answering.
+- Status: how many texts were translated and how many are left, that Google isn't answering, or that an error occurred.
 
 ## Files
 | File | Role |
@@ -47,10 +47,13 @@ Tabs that were already open need a reload.
 | `content.js` | Detection, segmenting, DOM updates, mutation tracking |
 | `popup.html` / `popup.js` | Toolbar popup |
 | `scripts/package.py` | Builds and checks the zips |
+| `tests/` | Browser test: loads the extension in Chromium with a stand-in for Google |
 | `releases/` | Zip of every version. The current one is also in the root |
 | `CHANGELOG.md` | Release notes |
 
 ## Releasing a new version
 1. Raise `version` in `manifest.json` and add a matching section to `CHANGELOG.md`.
 2. Run `python3 scripts/package.py` and commit the zips it creates.
-3. Merge to `main`. GitHub Actions checks the zip against the source and publishes the release.
+3. Merge to `main`. GitHub Actions checks the zip against the source, runs the browser test and publishes the release.
+
+To run the browser test yourself: `node --test tests/extension.test.js` (needs Node.js 22 or newer, the `playwright` package and its Chromium).

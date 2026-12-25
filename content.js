@@ -84,6 +84,7 @@
   let forced = false; // user asked for this page: skip the local language filter
   let germanSeen = false; // Google confirmed German text on this (non-German) page
   let failing = false; // last request failed; a retry is scheduled
+  let broken = false; // the last full scan hit an error, so text may be left over
   let retryTimer = null;
   let retryDelay = RETRY_MIN_MS;
   let translatedCount = 0;
@@ -336,7 +337,7 @@
     const els = [...root.querySelectorAll(ATTR_SELECTOR)];
     if (root.nodeType === 1) els.push(root);
     for (const el of els) {
-      if (insideSkippedCached(el)) continue;
+      if (guard(() => insideSkippedCached(el), true)) continue;
       const names = [...ATTRS];
       if (el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type)) names.push('value');
       for (const name of names) {
@@ -408,7 +409,7 @@
     }
     for (const b of blocks) {
       if (!b.isConnected || insideSkippedCached(b)) continue;
-      segs.push(...buildSegments(b).map((s) => ({ ...s, block: b })));
+      segs.push(...guard(() => buildSegments(b), []).map((s) => ({ ...s, block: b })));
     }
     return segs.filter(wanted);
   }
@@ -508,7 +509,7 @@
     const waits = [];
     const fresh = new Map();
     for (const s of segs) {
-      if (localCache.has(s.key)) s.apply(localCache.get(s.key));
+      if (localCache.has(s.key)) guard(() => s.apply(localCache.get(s.key)));
       else if (!inflight.has(s.key)) fresh.set(s.key, s);
     }
     for (const lang of ['de', 'auto']) {
@@ -516,24 +517,37 @@
     }
     for (const s of segs) {
       const p = inflight.get(s.key);
-      if (p) waits.push(p.then((r) => s.apply(r)));
+      if (p) waits.push(p.then((r) => guard(() => s.apply(r))));
     }
     return Promise.all(waits);
   }
 
   // ---------- scanning ----------
   function inViewport(el) {
-    const r = (el.host || el).getBoundingClientRect();
+    // Only a shadow root stands for its host. Links have a .host too: a string.
+    const r = (el.nodeType === 11 ? el.host : el).getBoundingClientRect();
     return r.bottom > -50 && r.top < innerHeight * 1.5 && (r.width || r.height);
+  }
+
+  // One odd element must never stop the rest of the page from being translated.
+  function guard(fn, fallback) {
+    try {
+      return fn();
+    } catch (e) {
+      broken = true;
+      console.error('Auto Translate:', e);
+      return fallback;
+    }
   }
 
   // Translate on-screen segments first (own fast queue), then the rest.
   async function translateRoots(roots) {
-    const segs = collectFrom(roots);
+    if (roots.includes(document.documentElement)) broken = false;
+    const segs = guard(() => collectFrom(roots), []);
     if (!segs.length) return;
     const first = [];
     const rest = [];
-    for (const s of segs) (!s.block || inViewport(s.block) ? first : rest).push(s);
+    for (const s of segs) (guard(() => !s.block || inViewport(s.block), true) ? first : rest).push(s);
     const firstDone = translateSegments(first, true);
     translateSegments(rest, false);
     await firstDone;
@@ -826,11 +840,20 @@
     }
   });
 
+  // Texts on the page right now that should be English but have no answer yet.
+  // Counted from the page itself, so the popup can't claim success too early.
+  function countRemaining() {
+    if (!active || showingOriginal || !document.documentElement) return 0;
+    return guard(() => collectFrom([document.documentElement]).filter((s) => !localCache.has(s.key)).length, 0);
+  }
+
   const status = () => ({
     active,
     showingOriginal,
     detected,
     failing,
+    remaining: countRemaining(),
+    broken,
     translated: translatedCount,
     lang: langAttr(),
     host: HOST,
