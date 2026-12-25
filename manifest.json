@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Auto Translate DE → EN",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Automatically translates German text into English the moment it loads, on any page. No clicks, no prompts.",
   "minimum_chrome_version": "119",
   "permissions": ["storage", "unlimitedStorage"],

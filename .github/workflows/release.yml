@@ -1,7 +1,7 @@
 name: Release
 
-# Pull requests: check that the packaged zips match the source.
-# main: same check, then publish a release if this version has none yet.
+# Pull requests: check that the packaged zips match the source and run the browser test.
+# main: same checks, then publish a release if this version has none yet.
 on:
   pull_request:
   push:
@@ -23,6 +23,12 @@ jobs:
           for f in *.js; do node --check "$f"; done
       - name: Check packaged zips
         run: python3 scripts/package.py --check
+      - name: Test the extension in Chromium
+        run: |
+          # Installed outside the checkout, so nothing ends up in the package.
+          npm install --prefix "$RUNNER_TEMP" --no-audit --no-fund playwright@1.63.0
+          "$RUNNER_TEMP/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/node_modules" node --test tests/extension.test.js
 
   release:
     needs: check

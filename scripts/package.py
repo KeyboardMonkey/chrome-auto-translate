@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RELEASES = ROOT / "releases"
 NAME = "chrome-auto-translate-v{}.zip"
-NOT_PACKAGED = re.compile(r"^(\.|scripts/|releases/)|\.(md|zip)$")
+NOT_PACKAGED = re.compile(r"^(\.|scripts/|releases/|tests/)|\.(md|zip)$")
 
 
 def git(*args):

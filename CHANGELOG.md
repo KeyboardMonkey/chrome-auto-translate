@@ -2,6 +2,15 @@
 
 Each section becomes the notes of the matching GitHub release.
 
+## 1.1.1
+
+Fixes German pages that stayed German, such as Wikipedia.
+
+- Fixed: a single link with a tooltip or an accessibility label stopped the translation of the whole page (introduced in 1.1.0)
+- Fixed: the popup said "Translated to English" while most of the page was still German. It now shows how many texts are left, or that an error occurred
+- Changed: a problem with one element no longer stops the rest of the page
+- Added: an automatic browser test that has to pass before a version is released
+
 ## 1.1.0
 
 Translates German text on any page, including German parts of English pages such as LinkedIn profiles.
